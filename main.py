@@ -1,9 +1,12 @@
 from fastapi import FastAPI, HTTPException, status
 
+from routers.auth import router as auth_router
 from routers.categories import router as categories_router
 from settings.db import ping
 
 app = FastAPI()
+
+app.include_router(auth_router)
 app.include_router(categories_router)
 
 

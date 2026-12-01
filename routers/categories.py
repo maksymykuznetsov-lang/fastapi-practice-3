@@ -1,24 +1,34 @@
 import logging
 from typing import Annotated
 
+from authx import RequestToken
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from models.category import Category
 from schemas.category import CategoryCreate, CategoryRead, CategoryUpdate
-from settings.db import get_db
+from services.categories import CategoryService, get_category_service
+from utils.security import security
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/categories", tags=["Categories"])
-SessionDepend = Annotated[AsyncSession, Depends(get_db)]
+CategoryServiceDep = Annotated[CategoryService, Depends(get_category_service)]
+TokenDep = Annotated[RequestToken, Depends(security.access_token_required)]
+
+
+def _ensure_admin(token: RequestToken) -> None:
+    role = getattr(token, "role", None)
+    if not role and isinstance(getattr(token, "payload", None), dict):
+        role = token.payload.get("role")
+    if role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
 
 
 @router.get("/", response_model=list[CategoryRead])
-async def get_categories(session: SessionDepend):
+async def get_categories(category_service: CategoryServiceDep):
     try:
-        result = await session.execute(select(Category))
-        return result.scalars().all()
+        return await category_service.get_all()
     except HTTPException:
         raise
     except Exception as exc:
@@ -30,12 +40,9 @@ async def get_categories(session: SessionDepend):
 
 
 @router.get("/{category_id}", response_model=CategoryRead)
-async def get_category(category_id: int, session: SessionDepend):
+async def get_category(category_id: int, category_service: CategoryServiceDep):
     try:
-        result = await session.execute(
-            select(Category).where(Category.id == category_id)
-        )
-        category = result.scalars().first()
+        category = await category_service.get_by_id(category_id=category_id)
         if not category:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -53,17 +60,18 @@ async def get_category(category_id: int, session: SessionDepend):
 
 
 @router.post("/", response_model=CategoryRead, status_code=status.HTTP_201_CREATED)
-async def create_category(category_data: CategoryCreate, session: SessionDepend):
+async def create_category(
+    category_data: CategoryCreate,
+    category_service: CategoryServiceDep,
+    token: TokenDep,
+):
+    _ = token.sub
     try:
-        new_category = Category(**category_data.model_dump())
-        session.add(new_category)
-        await session.commit()
-        await session.refresh(new_category)
-        return new_category
+        return await category_service.create(data=category_data)
     except HTTPException:
         raise
     except Exception as exc:
-        await session.rollback()
+        await category_service.db.rollback()
         logger.exception("Failed to create category")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -75,30 +83,25 @@ async def create_category(category_data: CategoryCreate, session: SessionDepend)
 async def update_category(
     category_id: int,
     category_update: CategoryUpdate,
-    session: SessionDepend,
+    category_service: CategoryServiceDep,
+    token: TokenDep,
 ):
+    _ = token.sub
     try:
-        result = await session.execute(
-            select(Category).where(Category.id == category_id)
+        existing_category = await category_service.update(
+            category_id=category_id,
+            data=category_update,
         )
-        existing_category = result.scalars().first()
         if not existing_category:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Category not found",
             )
-
-        for field, value in category_update.model_dump(exclude_unset=True).items():
-            setattr(existing_category, field, value)
-
-        session.add(existing_category)
-        await session.commit()
-        await session.refresh(existing_category)
         return existing_category
     except HTTPException:
         raise
     except Exception as exc:
-        await session.rollback()
+        await category_service.db.rollback()
         logger.exception("Failed to update category with id %s", category_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -107,25 +110,24 @@ async def update_category(
 
 
 @router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_category(category_id: int, session: SessionDepend):
+async def delete_category(
+    category_id: int,
+    category_service: CategoryServiceDep,
+    token: TokenDep,
+):
+    _ensure_admin(token)
     try:
-        result = await session.execute(
-            select(Category).where(Category.id == category_id)
-        )
-        existing_category = result.scalars().first()
-        if not existing_category:
+        deleted = await category_service.delete(category_id=category_id)
+        if not deleted:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Category not found",
             )
-
-        await session.delete(existing_category)
-        await session.commit()
         return None
     except HTTPException:
         raise
     except Exception as exc:
-        await session.rollback()
+        await category_service.db.rollback()
         logger.exception("Failed to delete category with id %s", category_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
